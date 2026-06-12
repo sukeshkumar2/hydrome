@@ -38,6 +38,9 @@ yarn-error.*
 # typescript
 *.tsbuildinfo
 
+# graphify knowledge-graph output (generated)
+graphify-out/
+
 # generated native folders
 /ios
 /android
