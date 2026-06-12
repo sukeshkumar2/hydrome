@@ -1,0 +1,235 @@
+================================================================================
+DEPLOYING HYDROME TO A PHYSICAL iPHONE (LOCAL DEV BUILD) — HOW IT WORKS
+================================================================================
+A step-by-step, technical explanation of how this app gets onto the device and
+how it runs. This is the *development* workflow (not the App Store). Personal,
+local notes — git-ignored on purpose.
+
+Device used: iPhone 15 Pro · UDID 00008130-001045E90091401C
+Mac toolchain: Xcode 26.5, CocoaPods 1.16.2, Node, Expo SDK 56 / RN 0.85.
+
+
+--------------------------------------------------------------------------------
+0. THE BIG PICTURE — TWO HALVES OF A REACT NATIVE APP
+--------------------------------------------------------------------------------
+A React Native app is two distinct things glued together:
+
+  (A) NATIVE BINARY  — compiled Objective-C/Swift/C++ (your app's iOS shell +
+      all native modules: SQLite, Skia, Reanimated, Notifications...). This is
+      the ".app" that gets installed on the phone. It contains the JS *engine*
+      (Hermes) but, in development, NOT your JavaScript.
+
+  (B) JAVASCRIPT BUNDLE — all your app code (app/, components/, store/, etc.)
+      compiled into one JS file by Metro (the React Native bundler).
+
+In PRODUCTION, (B) is embedded inside (A) and shipped as one package.
+In DEVELOPMENT, (A) is installed once, and it fetches (B) over the network from
+the Metro dev server on your Mac — so you can edit JS and reload instantly
+without rebuilding the native binary. That fetch is the whole reason we need a
+running dev server (and, here, a tunnel).
+
+"Deploying locally" = build the native binary (A), install it on the phone, then
+point it at Metro to load the JS (B).
+
+
+--------------------------------------------------------------------------------
+1. WHY NOT EXPO GO?
+--------------------------------------------------------------------------------
+Expo Go is a generic pre-built host app from the App Store. It only works if:
+  - your project's Expo SDK matches the SDK Expo Go ships with, AND
+  - you only use native modules already baked into Expo Go.
+
+This project fails both:
+  - It targets Expo SDK 56, newer than the App Store Expo Go -> "incompatible".
+  - It uses native notifications + background fetch, which Expo Go can't run.
+
+So we need our OWN native binary that contains exactly this project's native
+modules. That binary is called a "development build" (a.k.a. dev client).
+
+
+--------------------------------------------------------------------------------
+2. WHY A LOCAL BUILD (NOT EAS CLOUD BUILD)?
+--------------------------------------------------------------------------------
+EAS Build (Expo's cloud) can produce the binary, but installing it on a physical
+iPhone needs "internal distribution", which requires registering the device's
+UDID in Apple's Developer Portal — and that needs a PAID Apple Developer Program
+membership ($99/yr).
+
+We have a FREE Apple ID only. A free "personal team" can still sign and install
+apps on your own device, but only via a LOCAL Xcode build (not EAS internal
+distribution). Tradeoffs of the free personal team:
+  - The signing certificate EXPIRES after ~7 days -> rebuild weekly.
+  - It CANNOT use certain capabilities (notably Push Notifications).
+  - It cannot distribute via TestFlight / App Store.
+
+Hence: build locally with Xcode using the free personal team.
+
+
+--------------------------------------------------------------------------------
+3. THE SIGNING MODEL (WHY APPLE IDs / TEAMS / TRUST MATTER)
+--------------------------------------------------------------------------------
+iOS refuses to run native code unless it's cryptographically signed by a trusted
+developer identity. The chain:
+
+  Apple ID -> "Team" (free personal team here) -> Development Certificate ->
+  Provisioning Profile (ties: your app's bundle id + the cert + allowed device
+  UDIDs) -> embedded into the .app at build time.
+
+Xcode's "Automatically manage signing" creates the cert + profile for you and
+registers the connected device. We did this once in Xcode (selecting the
+personal team). After that the CLI can reuse those credentials automatically.
+
+Two device-side trust gates also exist:
+  - DEVELOPER MODE (Settings > Privacy & Security): iOS 16+ requires this ON to
+    run any development-signed app. Toggling it forces a reboot.
+  - TRUST THE DEVELOPER CERT (Settings > General > VPN & Device Management): you
+    explicitly trust "Apple Development: <your email>" before first launch.
+
+
+--------------------------------------------------------------------------------
+4. WHAT "npx expo run:ios" ACTUALLY DOES (THE BUILD PIPELINE)
+--------------------------------------------------------------------------------
+One command orchestrates several tools:
+
+  a) PREBUILD — generates the native iOS project (the ios/ folder) from your
+     app.json + config plugins. This is the "managed -> native" step. Config
+     plugins (expo-notifications, expo-build-properties, our custom
+     withNoPushEntitlement, etc.) each mutate the native project: Info.plist,
+     entitlements, AppDelegate, Podfile properties, etc.
+     (ios/ and android/ are git-ignored because they are regenerated here.)
+
+  b) POD INSTALL — CocoaPods resolves + integrates all native dependencies
+     (115 pods here: React Native core, Skia, Reanimated, Expo modules...) into
+     an .xcworkspace.
+
+  c) XCODEBUILD — compiles everything (Obj-C/Swift/C++), links it, signs it with
+     the provisioning profile, and produces Hydrome.app.
+
+  d) INSTALL — copies Hydrome.app onto the connected device (via devicectl).
+
+  e) LAUNCH + START METRO — launches the app and starts the Metro dev server so
+     the app can fetch the JS bundle.
+
+
+--------------------------------------------------------------------------------
+5. THE SPECIFIC PROBLEMS WE HIT AND THE FIXES (AND WHY)
+--------------------------------------------------------------------------------
+Each of these is now encoded in the repo so it doesn't recur:
+
+  PROBLEM: pod install failed on "React-Core-prebuilt ... Missing attribute
+           source".
+  WHY: RN 0.85 ships a *prebuilt* React Native core pod to speed builds; that
+       prebuilt podspec is broken in this version.
+  FIX: app.json -> expo-build-properties -> ios.buildReactNativeFromSource:true.
+       This flips RCT_USE_PREBUILT_RNCORE off so RN core is COMPILED FROM SOURCE
+       (slower first build, but it works).
+
+  PROBLEM: signing error "Personal teams do not support Push Notifications".
+  WHY: expo-notifications adds the `aps-environment` entitlement (for remote
+       push). Free personal teams can't use that capability.
+  FIX: plugins/withNoPushEntitlement.js deletes `aps-environment`. The app only
+       uses LOCAL notifications, which need no entitlement.
+       CAVEAT: this plugin currently loses plugin-ordering vs expo-notifications,
+       so after a `prebuild --clean` you must also manually delete
+       `aps-environment` from ios/Hydrome/Hydrome.entitlements before building.
+
+  PROBLEM: "Timed out waiting for destinations ... Developer Mode disabled".
+  WHY: iOS won't run dev-signed apps until Developer Mode is enabled.
+  FIX: enable it on the phone (forces a reboot), then retry.
+
+  PROBLEM: build script error "No such file or directory: .../Projects/Project".
+  WHY: the folder was "Project Water" — the SPACE broke unquoted paths in RN/
+       Expo build scripts (the path got cut at "Project").
+  FIX: renamed the project folder to "Hydrome" (no spaces). Keep it space-free.
+
+  PROBLEM: "precompiled file ... module cache path ..." mismatch after the
+           rename.
+  WHY: stale compiled module caches still referenced the old "Project Water"
+       path (inside node_modules/.../.DerivedData and Xcode DerivedData).
+  FIX: deleted those caches; clean rebuild.
+
+  PROBLEM: app launched but showed "No Script URL provided".
+  WHY: the first binary was a PLAIN debug build, not a dev client — the
+       expo-dev-client package wasn't installed, so there was no launcher and no
+       way to point at a remote/tunnel JS server.
+  FIX: installed expo-dev-client, re-prebuilt, rebuilt. Now the app boots into
+       a dev-launcher UI that can load any Metro URL.
+
+  PROBLEM: "failed to connect to http://169.254.150.21:8081".
+  WHY: a debug build bakes in the Mac's LAN IP to find Metro. This Wi-Fi
+       isolates clients and the Mac had a SELF-ASSIGNED 169.254.x.x address
+       (no real DHCP lease) — the phone simply can't route to it.
+  FIX: serve Metro through a TUNNEL (see section 6) so reachability doesn't
+       depend on the LAN at all.
+
+
+--------------------------------------------------------------------------------
+6. HOW THE RUNTIME CONNECTION WORKS (METRO + TUNNEL)
+--------------------------------------------------------------------------------
+At launch the dev client needs to fetch the JS bundle from Metro (default port
+8081 on the Mac). Three ways a device can reach Metro:
+
+  - LAN: phone hits the Mac's local IP directly. FAILS here (client isolation +
+    self-assigned IP).
+  - USB: only works for the Simulator / some setups; not reliable for a physical
+    device fetching the bundle here.
+  - TUNNEL: `expo start --tunnel` opens an ngrok tunnel that gives a PUBLIC URL
+    like https://<sub>.exp.direct. Your Mac's Metro is exposed through Expo's
+    relay servers, so the phone reaches it over the public internet — even on
+    cellular. This is what we use.
+
+We start it with:
+    npx expo start --tunnel --dev-client
+  - --tunnel    : route via the public exp.direct URL (bypass LAN).
+  - --dev-client: generate a dev-client deep link (hydrome://...) instead of an
+                  Expo Go URL.
+
+The dev client connects to that URL, downloads the JS bundle (built on demand by
+Metro), and runs it. The deep-link form is:
+    hydrome://expo-development-client/?url=https://<sub>.exp.direct
+(That's what the QR encodes; the app also remembers the last server.)
+
+IMPORTANT: because the cable is NOT used for the JS connection, you can UNPLUG
+the phone after the first install. The app keeps reloading over the tunnel. You
+only need the cable again to rebuild/reinstall the native binary.
+
+
+--------------------------------------------------------------------------------
+7. THE EVERYDAY LOOP (AFTER FIRST SETUP)
+--------------------------------------------------------------------------------
+JS / UI change (99% of the time):
+    1. npx expo start --tunnel --dev-client   (keep it running)
+    2. Open Hydrome; it reconnects to the last server.
+    3. Save a file -> Fast Refresh, or shake the phone -> Reload.
+    No rebuild. No cable.
+
+Native change (added/updated a native module or config plugin) OR cert expired
+(~weekly):
+    1. Plug in + unlock the iPhone.
+    2. npx expo run:ios --device 00008130-001045E90091401C
+       (if you ran `prebuild --clean`, first re-strip aps-environment from
+        ios/Hydrome/Hydrome.entitlements — see section 5)
+    3. Trust the cert again if iOS asks; then use the tunnel loop above.
+
+
+--------------------------------------------------------------------------------
+8. WHERE DATA LIVES ON THE PHONE
+--------------------------------------------------------------------------------
+All app data is stored ON-DEVICE in a local SQLite database (expo-sqlite,
+db/database.ts) inside the app's private sandbox. Tables: user (settings/
+profile), drink_logs, daily_stats, achievements. No server, no iCloud, no
+AsyncStorage/SecureStore — purely local. It persists across app restarts but is
+DELETED if you uninstall the app or do a clean reinstall.
+
+
+--------------------------------------------------------------------------------
+9. RELATION TO THE APP STORE (FOR LATER)
+--------------------------------------------------------------------------------
+This local flow is for DEVELOPMENT only. Shipping to the App Store is different:
+  - Requires a PAID Apple Developer account + an App Store Connect app record.
+  - Uses `eas build -p ios --profile production` (cloud build, full release
+    signing) then `eas submit` (after filling eas.json submit placeholders).
+  - The production binary EMBEDS the JS bundle (no Metro/tunnel at runtime).
+  - Push Notifications could be re-enabled there (paid team supports it); remove
+    the withNoPushEntitlement workaround for that build if you add remote push.
+See STORE_LISTING.md for the listing copy and submit steps.
