@@ -39,3 +39,7 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# store submission secrets (never commit)
+google-play-service-account.json
+*-service-account.json
